@@ -206,7 +206,7 @@ Index / search / detect / register_selfie accept exactly one image source (regis
 - 🔑 **Get an API key:** [sightradar.com/login](https://sightradar.com/login)
 - 💸 **Pricing:** [sightradar.com/pricing](https://sightradar.com/pricing)
 - 🔄 **Migrate from AWS Rekognition:** [sightradar.com/migrate](https://sightradar.com/migrate)
-- 📦 **Node.js / TypeScript SDK:** [github.com/sightradar-hq/sightradar-node](https://github.com/sightradar-hq/sightradar-node)
+- 📦 **Node.js / TypeScript SDK:** [npmjs.com/package/sightradar](https://www.npmjs.com/package/sightradar)
 
 ## License
 
