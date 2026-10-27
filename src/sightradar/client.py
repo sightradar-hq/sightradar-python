@@ -114,6 +114,14 @@ class SightRadar:
             if content_type:
                 headers["Content-Type"] = content_type
 
+        # Only retry when it is SAFE: a GET (idempotent by definition) or a
+        # mutating call that carries an Idempotency-Key, so a retry can never
+        # double-charge or duplicate a resource. Mirrors the Node SDK.
+        retryable = self.max_retries > 0 and (
+            method == "GET" or idempotency_key is not None
+        )
+        max_retries = self.max_retries if retryable else 0
+
         attempt = 0
         while True:
             req = urlrequest.Request(
@@ -126,13 +134,12 @@ class SightRadar:
             except urlerror.HTTPError as e:
                 # Retry only the designated transient statuses, and only when
                 # retries are enabled and attempts remain.
-                if (
-                    e.code in _RETRYABLE_STATUSES
-                    and attempt < self.max_retries
-                ):
+                if e.code in _RETRYABLE_STATUSES and attempt < max_retries:
                     retry_after = _parse_retry_after(
                         e.headers.get("Retry-After") if e.headers else None
                     )
+                    # Release the abandoned response's socket before waiting.
+                    e.close()
                     time.sleep(_backoff_delay(attempt, retry_after))
                     attempt += 1
                     continue
