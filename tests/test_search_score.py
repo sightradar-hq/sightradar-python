@@ -132,6 +132,52 @@ def test_retry_recovers_on_transient_503():
     assert w.balance_credits == 500
 
 
+def _http_error(code: int, payload: bytes = b'{"error":"x"}'):
+    from urllib import error as urlerror
+
+    err = urlerror.HTTPError(
+        "https://api.sightradar.com/v1/x", code, "err", hdrs=None,
+        fp=io.BytesIO(payload),
+    )
+    err.close = mock.Mock(wraps=err.close)  # type: ignore[method-assign]
+    return err
+
+
+def test_retry_skips_post_without_idempotency_key():
+    """A mutating call with no Idempotency-Key must never be replayed."""
+    from sightradar.errors import SightRadarError
+
+    err = _http_error(503)
+    sr = SightRadar(api_key="frs_test_key", max_retries=3)
+    with mock.patch("sightradar.client.time.sleep") as slept, mock.patch(
+        "sightradar.client.urlrequest.urlopen", side_effect=err
+    ) as opened:
+        with pytest.raises(SightRadarError):
+            sr.create_collection("evt-1")
+    assert opened.call_count == 1
+    slept.assert_not_called()
+
+
+def test_retry_replays_post_with_idempotency_key_and_closes_response():
+    err = _http_error(429)
+    ok = _FakeResponse(200, {"collection_id": "c", "photo_id": "p", "faces_indexed": 1})
+    seq = [err, ok]
+
+    def _side_effect(*a, **k):
+        item = seq.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    sr = SightRadar(api_key="frs_test_key", max_retries=2)
+    with mock.patch("sightradar.client.time.sleep"), mock.patch(
+        "sightradar.client.urlrequest.urlopen", side_effect=_side_effect
+    ) as opened:
+        sr.index("c", url="https://x/y.jpg", idempotency_key="photo-p-v1")
+    assert opened.call_count == 2
+    err.close.assert_called_once()
+
+
 def test_submit_batch_validates_op():
     sr = SightRadar(api_key="frs_test_key")
     with pytest.raises(Exception):

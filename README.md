@@ -155,8 +155,8 @@ ok = verify_webhook_signature(
 ## Retries and idempotency
 
 Retries are off by default. Pass ``max_retries`` to retry 429/502/503 with
-backoff. Pass ``idempotency_key`` on billable calls so a retry can never
-double-charge you.
+backoff. Only GETs and calls that carry an ``idempotency_key`` are retried, so
+a retry can never double-charge you.
 
 ```python
 sr = SightRadar(api_key="frs_...", max_retries=3)
