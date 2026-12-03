@@ -137,6 +137,7 @@ def test_delete_selfie_path_and_default_query():
     assert r.deleted == ["p1", "p2"] and r.deleted_count == 2
     assert r.deleted_selfie_ids == ["s1"] and r.deleted_user_ids == ["u1"]
     assert r.mode == "immediate" and r.verified and not r.restorable
+    assert r.unsuccessful == []  # in the spec's response; always empty on a 200
 
 
 def test_delete_selfie_sends_userId_and_compliance():
