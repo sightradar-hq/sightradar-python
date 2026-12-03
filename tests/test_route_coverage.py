@@ -271,10 +271,14 @@ def test_batch_statuses_posts_batch_ids():
     assert len(out) == 1 and out[0].pending == 3 and not out[0].done
 
 
-def test_batch_statuses_needs_an_id():
+def test_batch_statuses_of_nothing_is_empty_without_a_request():
+    """A retry can requeue nothing (``batch_ids == []``). Polling that result,
+    as the README shows, must not raise and must not send the 400-bound body."""
     seen, patch = _capture({"batches": []})
-    with patch, pytest.raises(SightRadarError):
-        _client().batch_statuses([])
+    with patch:
+        assert _client().batch_statuses([]) == []
+        r = RequeueResult.from_dict({"preview_id": "p", "requeued": 0, "batch_ids": []})
+        assert _client().batch_statuses(r.batch_ids) == []
     assert seen["calls"] == 0
 
 
@@ -319,6 +323,17 @@ def test_list_failed_batch_photos_query():
 def test_list_failed_batch_photos_requires_reason_code():
     with pytest.raises(TypeError):
         _client().list_failed_batch_photos()  # type: ignore[call-arg]
+
+
+def test_empty_reason_code_fails_before_any_request():
+    seen, patch = _capture({})
+    sr = _client()
+    with patch:
+        with pytest.raises(SightRadarError):
+            sr.list_failed_batch_photos("")
+        with pytest.raises(SightRadarError):
+            sr.preview_failed_batch_requeue("")
+    assert seen["calls"] == 0
 
 
 _PREVIEW = {
