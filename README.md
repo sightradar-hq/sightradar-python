@@ -126,6 +126,29 @@ status = sr.deletion_status("event-2026")        # status.erased -> phase comple
 # One photo's faces only.
 sr.delete_photo("event-2026", "img-42")
 sr.restore_photo("event-2026", "img-42")
+
+# After a delete has fully completed, start the same id again, empty.
+sr.recreate_collection("event-2026")
+```
+
+Selfie deletes are immediate and NOT restorable. They remove registered
+selfies only; photo faces stay until you call `delete_photo`.
+
+```python
+# One selfie, by the selfie_id you registered it with.
+r = sr.delete_selfie("event-2026", "selfie-7")
+# Only one user's copy, recorded as a compliance erasure.
+sr.delete_selfie("event-2026", "selfie-7", user_id="user-42", compliance=True)
+# Every selfie of one user.
+r = sr.delete_user_selfies("event-2026", "user-42")
+print(r.deleted_selfie_ids, r.deleted_count)
+```
+
+Counts come from a fast registry. Pass `verify=True` for a live read:
+
+```python
+sr.describe_collection("event-2026", verify=True).counts_source   # "engine"
+sr.collection_metrics("event-2026", verify=True)
 ```
 
 ## Batches and webhooks
@@ -141,6 +164,16 @@ batch = sr.submit_batch(
 )
 status = sr.get_batch(batch.batch_id)            # .succeeded / .failed / .pending / .done
 page = sr.get_batch_photos(batch.batch_id)       # per-photo results, paginated
+many = sr.batch_statuses([batch.batch_id])       # up to 5,000 batches in one call
+
+# All your batches, newest first, page by page.
+batches = sr.list_batches(limit=100)
+while batches.has_more:
+    batches = sr.list_batches(
+        limit=100,
+        before_created=batches.next_before_created,
+        before_id=batches.next_before_id,
+    )
 
 # In your webhook handler (raw body, not parsed JSON):
 from sightradar import verify_webhook_signature
@@ -152,11 +185,41 @@ ok = verify_webhook_signature(
 )
 ```
 
+## Failed batch photos
+
+```python
+# Photos that failed and were not charged, for one reason, across all batches.
+page = sr.list_failed_batch_photos("image_fetch_failed")
+for p in page["photos"]:
+    print(p["batch_id"], p["external_id"], p["image_url"])
+# Next page: after_created=page["next_after_created"], after_id=page["next_after_id"]
+
+# Retry photos that failed for insufficient_credits, internal_error or
+# retry_exhausted. Two steps: a free preview, then the run (billable).
+preview = sr.preview_failed_batch_requeue("insufficient_credits", limit=500)
+print(preview.selected, preview.estimated_credits)   # check before you run it
+result = sr.execute_failed_batch_requeue(preview.preview_id)
+print(result.requeued, sr.batch_statuses(result.batch_ids))
+```
+
+Photos that failed with `image_fetch_failed` cannot be retried this way:
+submit them again in a new batch once your image host answers.
+
+## Failed webhook deliveries
+
+```python
+for d in sr.list_webhook_dead_letters(limit=50):
+    print(d.delivery_id, d.attempts, d.last_status_code)
+sr.replay_webhook_dead_letters(["delivery-1"])   # these ones
+sr.replay_webhook_dead_letters()                 # every failed delivery
+```
+
 ## Retries and idempotency
 
 Retries are off by default. Pass ``max_retries`` to retry 429/502/503 with
 backoff. Only GETs and calls that carry an ``idempotency_key`` are retried, so
-a retry can never double-charge you.
+a retry can never double-charge you. Deletes, the failed-photo retry and
+the webhook replay are never retried for you.
 
 ```python
 sr = SightRadar(api_key="frs_...", max_retries=3)
@@ -168,6 +231,9 @@ sr.index("event-2026", url="https://example.com/a.jpg", idempotency_key="photo-a
 ```python
 print(sr.wallet().balance_credits)
 print(sr.usage(days=30))
+daily = sr.usage_daily(from_="2026-11-01", to="2026-11-30")   # chart series
+print(daily["dates"], daily["total_credits"])
+print(sr.usage_storage(days=90)["series"])                    # storage charges per day
 ```
 
 ## Errors

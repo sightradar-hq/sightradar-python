@@ -20,6 +20,11 @@ class Collection:
     selfie_count: int = 0
     created_at: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    # Where the counts came from: "postgres" (the gateway's count registry) or
+    # "engine" (a live read, for example with ``verify=True``).
+    counts_source: Optional[str] = None
+    # Set on ``deletion_pending`` collections: when the soft delete becomes permanent.
+    purge_after: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Collection":
@@ -31,6 +36,8 @@ class Collection:
             selfie_count=d.get("selfie_count", 0) or 0,
             created_at=d.get("created_at"),
             raw=d,
+            counts_source=d.get("counts_source"),
+            purge_after=d.get("purge_after"),
         )
 
 
@@ -329,6 +336,161 @@ class DeletionStatus:
             purge_after=d.get("purge_after"),
             requested_at=d.get("requested_at"),
             completed_at=d.get("completed_at"),
+            last_error=d.get("last_error"),
+            raw=d,
+        )
+
+
+class BatchList(List[Batch]):
+    """One page of batches from ``list_batches``: a list of :class:`Batch`
+    that also carries the cursor for the next page.
+
+    While ``has_more`` is true, pass ``next_before_created`` and
+    ``next_before_id`` back to ``list_batches`` as ``before_created`` and
+    ``before_id``.
+    """
+
+    has_more: bool = False
+    next_before_created: Optional[str] = None
+    next_before_id: Optional[str] = None
+
+    @classmethod
+    def from_response(cls, d: Any) -> "BatchList":
+        items = d.get("batches", []) if isinstance(d, dict) else d
+        page = cls(Batch.from_dict(b) for b in (items or []))
+        if isinstance(d, dict):
+            page.has_more = bool(d.get("has_more", False))
+            page.next_before_created = d.get("next_before_created")
+            page.next_before_id = d.get("next_before_id")
+        return page
+
+
+@dataclass
+class SubjectDeletion:
+    """Result of ``delete_selfie`` or ``delete_user_selfies``.
+
+    ``deleted`` holds the point ids of the removed selfies (the ``point_id``
+    returned at registration) and is empty when nothing was stored. These
+    deletes are always immediate, so ``restorable`` is False.
+    """
+
+    collection_id: str = ""
+    selfie_id: Optional[str] = None
+    user_id: Optional[str] = None
+    deleted: List[str] = field(default_factory=list)
+    deleted_selfie_ids: List[str] = field(default_factory=list)
+    deleted_user_ids: List[str] = field(default_factory=list)
+    deleted_count: int = 0
+    mode: Optional[str] = None
+    compliance: bool = False
+    verified: bool = False
+    restorable: bool = False
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "SubjectDeletion":
+        return cls(
+            collection_id=d.get("collection_id", ""),
+            selfie_id=d.get("selfie_id"),
+            user_id=d.get("user_id"),
+            deleted=list(d.get("deleted", []) or []),
+            deleted_selfie_ids=list(d.get("deleted_selfie_ids", []) or []),
+            deleted_user_ids=list(d.get("deleted_user_ids", []) or []),
+            deleted_count=d.get("deleted_count", 0) or 0,
+            mode=d.get("mode"),
+            compliance=bool(d.get("compliance", False)),
+            verified=bool(d.get("verified", False)),
+            restorable=bool(d.get("restorable", False)),
+            raw=d,
+        )
+
+
+@dataclass
+class RequeuePreview:
+    """Result of ``preview_failed_batch_requeue``. Nothing has been retried or
+    charged. ``preview_id`` is valid until ``preview_expires_at`` and usable
+    once. ``balance_credits`` and ``has_estimated_balance`` are a snapshot,
+    not a reservation."""
+
+    preview_id: Optional[str] = None
+    preview_expires_at: Optional[str] = None
+    reason_code: Optional[str] = None
+    selected: int = 0
+    limit: Optional[int] = None
+    stagger_seconds: Optional[int] = None
+    credits_per_photo: int = 0
+    estimated_credits: int = 0
+    balance_credits: int = 0
+    has_estimated_balance: bool = False
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "RequeuePreview":
+        return cls(
+            preview_id=d.get("preview_id"),
+            preview_expires_at=d.get("preview_expires_at"),
+            reason_code=d.get("reason_code"),
+            selected=d.get("selected", 0) or 0,
+            limit=d.get("limit"),
+            stagger_seconds=d.get("stagger_seconds"),
+            credits_per_photo=d.get("credits_per_photo", 0) or 0,
+            estimated_credits=d.get("estimated_credits", 0) or 0,
+            balance_credits=d.get("balance_credits", 0) or 0,
+            has_estimated_balance=bool(d.get("has_estimated_balance", False)),
+            raw=d,
+        )
+
+
+@dataclass
+class RequeueResult:
+    """Result of ``execute_failed_batch_requeue``. ``requeued`` can be lower
+    than ``preview_selected``. ``batch_ids`` are the batches that were
+    reopened; poll them with ``batch_statuses``."""
+
+    preview_id: Optional[str] = None
+    reason_code: Optional[str] = None
+    preview_selected: int = 0
+    requeued: int = 0
+    batch_ids: List[str] = field(default_factory=list)
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "RequeueResult":
+        return cls(
+            preview_id=d.get("preview_id"),
+            reason_code=d.get("reason_code"),
+            preview_selected=d.get("preview_selected", 0) or 0,
+            requeued=d.get("requeued", 0) or 0,
+            batch_ids=list(d.get("batch_ids", []) or []),
+            raw=d,
+        )
+
+
+@dataclass
+class WebhookDeadLetter:
+    """A webhook delivery that used up its retry budget. Metadata only: the
+    payload and the signing secret are never returned."""
+
+    delivery_id: Optional[str] = None
+    webhook_endpoint_id: Optional[str] = None
+    url: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    attempts: int = 0
+    failed_at: Optional[str] = None
+    last_status_code: Optional[int] = None
+    last_error: Optional[str] = None
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "WebhookDeadLetter":
+        return cls(
+            delivery_id=d.get("delivery_id"),
+            webhook_endpoint_id=d.get("webhook_endpoint_id"),
+            url=d.get("url"),
+            idempotency_key=d.get("idempotency_key"),
+            attempts=d.get("attempts", 0) or 0,
+            failed_at=d.get("failed_at"),
+            last_status_code=d.get("last_status_code"),
             last_error=d.get("last_error"),
             raw=d,
         )
