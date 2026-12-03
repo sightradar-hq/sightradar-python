@@ -695,10 +695,13 @@ class SightRadar:
         Batches you do not own, and ids that do not exist, are left out of the
         result. The order follows ``batch_ids``. Useful for polling the batches
         reopened by :meth:`execute_failed_batch_requeue`. Free.
+
+        An empty ``batch_ids`` returns an empty list without a request, so the
+        ``batch_ids`` of a retry that requeued nothing can be passed straight in.
         """
         ids = list(batch_ids)
         if not ids:
-            raise SightRadarError("batch_statuses needs at least one batch id")
+            return []
         d = self._request("POST", "/v1/batches/statuses", json_body={"batch_ids": ids})
         items = d.get("batches", d) if isinstance(d, dict) else d
         return [Batch.from_dict(b) for b in (items or [])]
@@ -744,6 +747,8 @@ class SightRadar:
         ``external_id``, ``photo_index``, ``op``, ``image_url``,
         ``reason_code``, ``created_at`` and ``failed_at``. Read-only and free.
         """
+        if not reason_code:
+            raise SightRadarError("list_failed_batch_photos requires a reason_code")
         return self._request(
             "GET",
             "/v1/batches/failed",
@@ -777,6 +782,10 @@ class SightRadar:
         ``preview_id`` that is valid for ten minutes and usable once. Pass it
         to :meth:`execute_failed_batch_requeue` to run the retry.
         """
+        if not reason_code:
+            raise SightRadarError(
+                "preview_failed_batch_requeue requires a reason_code"
+            )
         payload: Dict[str, Any] = {"reason_code": reason_code, "execute": False}
         if limit is not None:
             payload["limit"] = limit
@@ -793,9 +802,10 @@ class SightRadar:
         """Step 2: run the retry described by a preview. Billable.
 
         Retried photos are charged when they are processed. Fewer photos than
-        the preview selected may be requeued if some stopped being eligible.
-        ``batch_ids`` lists the batches that were reopened; poll them with
-        :meth:`batch_statuses`.
+        the preview selected may be requeued if some stopped being eligible,
+        down to none (``requeued == 0`` with an empty ``batch_ids``). That is
+        still a successful, used-up execute. ``batch_ids`` lists the batches
+        that were reopened; poll them with :meth:`batch_statuses`.
 
         A preview can be executed once. This call is never retried
         automatically: after an error, check :meth:`batch_statuses` or make a
