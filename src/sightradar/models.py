@@ -371,7 +371,9 @@ class SubjectDeletion:
 
     ``deleted`` holds the point ids of the removed selfies (the ``point_id``
     returned at registration) and is empty when nothing was stored. These
-    deletes are always immediate, so ``restorable`` is False.
+    deletes are always immediate, so ``restorable`` is False. ``unsuccessful``
+    is always empty: a delete that cannot be completed raises (503) instead of
+    returning a partial result.
     """
 
     collection_id: str = ""
@@ -380,6 +382,7 @@ class SubjectDeletion:
     deleted: List[str] = field(default_factory=list)
     deleted_selfie_ids: List[str] = field(default_factory=list)
     deleted_user_ids: List[str] = field(default_factory=list)
+    unsuccessful: List[Dict[str, Any]] = field(default_factory=list)
     deleted_count: int = 0
     mode: Optional[str] = None
     compliance: bool = False
@@ -396,6 +399,7 @@ class SubjectDeletion:
             deleted=list(d.get("deleted", []) or []),
             deleted_selfie_ids=list(d.get("deleted_selfie_ids", []) or []),
             deleted_user_ids=list(d.get("deleted_user_ids", []) or []),
+            unsuccessful=list(d.get("unsuccessful", []) or []),
             deleted_count=d.get("deleted_count", 0) or 0,
             mode=d.get("mode"),
             compliance=bool(d.get("compliance", False)),
