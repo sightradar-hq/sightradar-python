@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sightradar"
-version = "1.1.2"
+dynamic = ["version"]
 description = "Official Python client for the SightRadar face recognition API"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -27,6 +27,9 @@ Documentation = "https://sightradar.com/docs"
 Source = "https://github.com/sightradar-hq/sightradar-python"
 Pricing = "https://sightradar.com/pricing"
 "Migrate from AWS Rekognition" = "https://sightradar.com/migrate"
+
+[tool.hatch.version]
+path = "src/sightradar/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sightradar"]
