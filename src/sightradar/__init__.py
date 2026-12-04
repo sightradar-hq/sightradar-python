@@ -15,6 +15,7 @@ The API is Rekognition-compatible in shape but exposed through a small, explicit
 surface here. Every call raises :class:`SightRadarError` on a non-2xx response.
 """
 
+from ._version import __version__
 from .client import SightRadar, verify_webhook_signature
 from .errors import (
     SightRadarError,
@@ -36,9 +37,12 @@ from .models import (
     SelfieResult,
     DeletionReceipt,
     DeletionStatus,
+    SubjectDeletion,
+    BatchList,
+    RequeuePreview,
+    RequeueResult,
+    WebhookDeadLetter,
 )
-
-__version__ = "1.1.2"
 
 __all__ = [
     "SightRadar",
@@ -60,5 +64,10 @@ __all__ = [
     "SelfieResult",
     "DeletionReceipt",
     "DeletionStatus",
+    "SubjectDeletion",
+    "BatchList",
+    "RequeuePreview",
+    "RequeueResult",
+    "WebhookDeadLetter",
     "__version__",
 ]

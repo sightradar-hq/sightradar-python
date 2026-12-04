@@ -21,22 +21,26 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import quote, urlencode
 
+from ._version import __version__
 from .errors import SightRadarError, error_for_status
 from .models import (
     Batch,
+    BatchList,
     Collection,
     CompareResult,
     DeletionReceipt,
     DeletionStatus,
     DetectResult,
     IndexResult,
+    RequeuePreview,
+    RequeueResult,
     SearchResult,
     SelfieResult,
+    SubjectDeletion,
     Wallet,
     Webhook,
+    WebhookDeadLetter,
 )
-
-__version__ = "1.1.1"
 
 # HTTP statuses that are safe to retry when retries are enabled.
 _RETRYABLE_STATUSES = frozenset({429, 502, 503})
@@ -220,8 +224,19 @@ class SightRadar:
         items = d.get("collections", d) if isinstance(d, dict) else d
         return [Collection.from_dict(c) for c in (items or [])]
 
-    def describe_collection(self, collection_id: str) -> Collection:
-        d = self._request("GET", f"/v1/collections/{_seg(collection_id)}")
+    def describe_collection(
+        self, collection_id: str, *, verify: bool = False
+    ) -> Collection:
+        """Describe a collection with its photo, face and selfie counts.
+
+        ``verify=True`` forces a live engine read of the counts instead of the
+        gateway's count registry (``counts_source`` becomes ``"engine"``).
+        """
+        d = self._request(
+            "GET",
+            f"/v1/collections/{_seg(collection_id)}",
+            query={"verify": "true"} if verify else None,
+        )
         return Collection.from_dict(d)
 
     def delete_collection(
@@ -259,6 +274,19 @@ class SightRadar:
         """Undo a soft delete while the collection is still in its grace window."""
         return self._request("POST", f"/v1/collections/{_seg(collection_id)}/restore")
 
+    def recreate_collection(self, collection_id: str) -> Collection:
+        """Bring back a fully deleted collection as a new, empty one under the same id.
+
+        Works only once the deletion has completed (``status == "deleted"``).
+        Nothing from before the delete comes back: index the photos you still
+        need again. Raises (409) while the collection is active, still being
+        deleted, was erased as compliance-class, or has earlier work still
+        queued. For a soft delete in its grace window use
+        :meth:`restore_collection` instead. Free.
+        """
+        d = self._request("POST", f"/v1/collections/{_seg(collection_id)}/recreate")
+        return Collection.from_dict(d)
+
     def deletion_status(self, collection_id: str) -> DeletionStatus:
         """Authoritative status of an asynchronous collection deletion.
 
@@ -268,9 +296,20 @@ class SightRadar:
         d = self._request("GET", f"/v1/collections/{_seg(collection_id)}/deletion")
         return DeletionStatus.from_dict(d)
 
-    def collection_metrics(self, collection_id: str) -> Collection:
-        """Live face/selfie counts straight from the engine."""
-        d = self._request("GET", f"/v1/collections/{_seg(collection_id)}/metrics")
+    def collection_metrics(
+        self, collection_id: str, *, verify: bool = False
+    ) -> Collection:
+        """Photo, face and selfie counts for one collection.
+
+        The counts come from the gateway's count registry. ``verify=True``
+        forces a live engine read instead (``counts_source`` becomes
+        ``"engine"``).
+        """
+        d = self._request(
+            "GET",
+            f"/v1/collections/{_seg(collection_id)}/metrics",
+            query={"verify": "true"} if verify else None,
+        )
         return Collection.from_dict(d)
 
     def delete_photo(
@@ -299,6 +338,68 @@ class SightRadar:
             "POST",
             f"/v1/collections/{_seg(collection_id)}/photos/{_seg(photo_id)}/restore",
         )
+
+    def delete_selfie(
+        self,
+        collection_id: str,
+        selfie_id: str,
+        *,
+        user_id: Optional[str] = None,
+        compliance: bool = False,
+    ) -> SubjectDeletion:
+        """Delete one registered selfie by the ``selfie_id`` you registered it with.
+
+        Immediate and NOT restorable: every stored version of that selfie is
+        removed before the call returns. An unknown or already deleted
+        ``selfie_id`` succeeds with an empty ``deleted`` list. Photo faces are
+        not touched; use :meth:`delete_photo` for those.
+
+        If the same ``selfie_id`` was registered under several users, pass
+        ``user_id`` to delete only that user's copy. ``compliance=True`` records
+        the erasure as compliance-class in your audit trail. Free.
+
+        This call is never retried automatically. It is safe to call again
+        yourself after a 503: the delete converges.
+        """
+        sid = _subject_id(selfie_id, "selfie_id")
+        query: Dict[str, Any] = {}
+        if user_id is not None:
+            # An empty user_id must never widen the delete to every user's copy.
+            query["userId"] = _subject_id(user_id, "user_id")
+        if compliance:
+            query["compliance"] = "true"
+        d = self._request(
+            "DELETE",
+            f"/v1/collections/{_seg(collection_id)}/selfies/{_seg(sid)}",
+            query=query or None,
+        )
+        return SubjectDeletion.from_dict(d)
+
+    def delete_user_selfies(
+        self,
+        collection_id: str,
+        user_id: str,
+        *,
+        compliance: bool = False,
+    ) -> SubjectDeletion:
+        """Delete every selfie registered under ``user_id`` in the collection.
+
+        Immediate and NOT restorable. An unknown ``user_id`` succeeds with an
+        empty ``deleted`` list. ``deleted_selfie_ids`` lists what was removed.
+        Photo faces are not touched: there is no link between a photo face and
+        a user, so use :meth:`delete_photo` to remove a person from indexed
+        photos. Free.
+
+        This call is never retried automatically. It is safe to call again
+        yourself after a 503: the delete converges.
+        """
+        uid = _subject_id(user_id, "user_id")
+        d = self._request(
+            "DELETE",
+            f"/v1/collections/{_seg(collection_id)}/users/{_seg(uid)}",
+            query={"compliance": "true"} if compliance else None,
+        )
+        return SubjectDeletion.from_dict(d)
 
     # -- index / search -----------------------------------------------------
 
@@ -486,6 +587,39 @@ class SightRadar:
         """Usage report aggregated from the ledger."""
         return self._request("GET", "/v1/usage", query={"days": days})
 
+    def usage_daily(
+        self,
+        days: Optional[int] = None,
+        *,
+        from_: Optional[str] = None,
+        to: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Daily spend series for charting.
+
+        Returns one ``dates`` axis (UTC days, oldest first) and series aligned
+        to it: ``ops`` (one entry per operation with ``calls`` and ``credits``
+        arrays), ``ops_total_credits``, ``ops_total_calls``, ``storage`` and
+        ``total_credits``. Days with no activity are present with ``0``.
+
+        The window is the last ``days`` days (default 30, max 365), or a custom
+        range when both ``from_`` (inclusive) and ``to`` (exclusive) are given,
+        as ``YYYY-MM-DD`` or RFC 3339. A bare ``to`` date includes that whole
+        day. Free.
+        """
+        return self._request(
+            "GET", "/v1/usage/daily", query={"days": days, "from": from_, "to": to}
+        )
+
+    def usage_storage(self, days: Optional[int] = None) -> Dict[str, Any]:
+        """Daily face-vector storage charges, newest first.
+
+        Covers the last ``days`` days (default 90, max 365). Each ``series``
+        entry has ``billing_date``, ``vector_count``, ``credits`` (debited),
+        ``credits_owed`` (the full charge) and ``dry_run`` (a projection that
+        was never billed). Free.
+        """
+        return self._request("GET", "/v1/usage/storage", query={"days": days})
+
     # -- batches ------------------------------------------------------------
 
     def submit_batch(
@@ -522,9 +656,53 @@ class SightRadar:
         d = self._request("GET", f"/v1/batches/{_seg(batch_id)}")
         return Batch.from_dict(d)
 
-    def list_batches(self, *, limit: Optional[int] = None) -> List[Batch]:
-        """List batch jobs (most recent first, max 100 per call)."""
-        d = self._request("GET", "/v1/batches", query={"limit": limit})
+    def list_batches(
+        self,
+        *,
+        limit: Optional[int] = None,
+        before_created: Optional[str] = None,
+        before_id: Optional[str] = None,
+    ) -> BatchList:
+        """List batch jobs (most recent first, max 100 per call).
+
+        The result is a list of :class:`Batch` that also carries the cursor for
+        the next page. While ``has_more`` is true, pass ``next_before_created``
+        and ``next_before_id`` back as ``before_created`` and ``before_id``
+        (always both, exactly as returned)::
+
+            page = sr.list_batches(limit=100)
+            while page.has_more:
+                page = sr.list_batches(
+                    limit=100,
+                    before_created=page.next_before_created,
+                    before_id=page.next_before_id,
+                )
+        """
+        d = self._request(
+            "GET",
+            "/v1/batches",
+            query={
+                "limit": limit,
+                "before_created": before_created,
+                "before_id": before_id,
+            },
+        )
+        return BatchList.from_response(d)
+
+    def batch_statuses(self, batch_ids: List[str]) -> List[Batch]:
+        """Status and per-status counts for up to 5,000 batches in one call.
+
+        Batches you do not own, and ids that do not exist, are left out of the
+        result. The order follows ``batch_ids``. Useful for polling the batches
+        reopened by :meth:`execute_failed_batch_requeue`. Free.
+
+        An empty ``batch_ids`` returns an empty list without a request, so the
+        ``batch_ids`` of a retry that requeued nothing can be passed straight in.
+        """
+        ids = list(batch_ids)
+        if not ids:
+            return []
+        d = self._request("POST", "/v1/batches/statuses", json_body={"batch_ids": ids})
         items = d.get("batches", d) if isinstance(d, dict) else d
         return [Batch.from_dict(b) for b in (items or [])]
 
@@ -545,6 +723,105 @@ class SightRadar:
             f"/v1/batches/{_seg(batch_id)}/photos",
             query={"limit": limit, "after_index": after_index},
         )
+
+    def list_failed_batch_photos(
+        self,
+        reason_code: str,
+        *,
+        created_after: Optional[str] = None,
+        created_before: Optional[str] = None,
+        limit: Optional[int] = None,
+        after_created: Optional[str] = None,
+        after_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Batch photos that ended ``failed`` and were not charged, across all batches.
+
+        ``reason_code`` is required, for example ``"image_fetch_failed"``.
+        ``created_after`` (inclusive) and ``created_before`` (exclusive) bound
+        when the photo was submitted (RFC 3339). Rows come oldest first, up to
+        1,000 per page (default 500). While ``has_more`` is true, pass
+        ``next_after_created`` and ``next_after_id`` back as ``after_created``
+        and ``after_id`` (always both, exactly as returned).
+
+        Each entry in ``photos`` has ``batch_id``, ``collection_id``,
+        ``external_id``, ``photo_index``, ``op``, ``image_url``,
+        ``reason_code``, ``created_at`` and ``failed_at``. Read-only and free.
+        """
+        if not reason_code:
+            raise SightRadarError("list_failed_batch_photos requires a reason_code")
+        return self._request(
+            "GET",
+            "/v1/batches/failed",
+            query={
+                "reason_code": reason_code,
+                "created_after": created_after,
+                "created_before": created_before,
+                "limit": limit,
+                "after_created": after_created,
+                "after_id": after_id,
+            },
+        )
+
+    def preview_failed_batch_requeue(
+        self,
+        reason_code: str,
+        *,
+        limit: Optional[int] = None,
+        created_after: Optional[str] = None,
+        created_before: Optional[str] = None,
+        stagger_seconds: Optional[int] = None,
+    ) -> RequeuePreview:
+        """Step 1 of retrying failed batch photos: preview what would be retried.
+
+        ``reason_code`` must be ``"insufficient_credits"``, ``"internal_error"``
+        or ``"retry_exhausted"``. Photos that failed with ``image_fetch_failed``
+        are not retryable here: submit them again in a new batch.
+
+        Nothing is retried, reserved or charged by a preview. It returns how
+        many photos were ``selected``, the ``estimated_credits`` and a
+        ``preview_id`` that is valid for ten minutes and usable once. Pass it
+        to :meth:`execute_failed_batch_requeue` to run the retry.
+        """
+        if not reason_code:
+            raise SightRadarError(
+                "preview_failed_batch_requeue requires a reason_code"
+            )
+        payload: Dict[str, Any] = {"reason_code": reason_code, "execute": False}
+        if limit is not None:
+            payload["limit"] = limit
+        if created_after is not None:
+            payload["created_after"] = created_after
+        if created_before is not None:
+            payload["created_before"] = created_before
+        if stagger_seconds is not None:
+            payload["stagger_seconds"] = stagger_seconds
+        d = self._request("POST", "/v1/batches/failed/requeue", json_body=payload)
+        return RequeuePreview.from_dict(d)
+
+    def execute_failed_batch_requeue(self, preview_id: str) -> RequeueResult:
+        """Step 2: run the retry described by a preview. Billable.
+
+        Retried photos are charged when they are processed. Fewer photos than
+        the preview selected may be requeued if some stopped being eligible,
+        down to none (``requeued == 0`` with an empty ``batch_ids``). That is
+        still a successful, used-up execute. ``batch_ids`` lists the batches
+        that were reopened; poll them with :meth:`batch_statuses`.
+
+        A preview can be executed once. This call is never retried
+        automatically: after an error, check :meth:`batch_statuses` or make a
+        new preview before trying again. A second execute of the same preview
+        raises (409).
+        """
+        if not preview_id:
+            raise SightRadarError(
+                "execute_failed_batch_requeue needs the preview_id from a preview"
+            )
+        d = self._request(
+            "POST",
+            "/v1/batches/failed/requeue",
+            json_body={"preview_id": preview_id, "execute": True},
+        )
+        return RequeueResult.from_dict(d)
 
     # -- webhooks -----------------------------------------------------------
 
@@ -567,6 +844,39 @@ class SightRadar:
     def delete_webhook(self, webhook_id: str) -> Dict[str, Any]:
         """Delete a webhook endpoint."""
         return self._request("DELETE", f"/v1/webhooks/{_seg(webhook_id)}")
+
+    def list_webhook_dead_letters(
+        self, *, limit: Optional[int] = None
+    ) -> List[WebhookDeadLetter]:
+        """Webhook deliveries that used up their retry budget.
+
+        Returns delivery metadata only (never payloads or signing secrets), up
+        to ``limit`` entries (default 50, max 200). Fix your endpoint, then
+        send them again with :meth:`replay_webhook_dead_letters`.
+        """
+        d = self._request("GET", "/v1/webhooks/dead-letters", query={"limit": limit})
+        items = d.get("dead_letters", d) if isinstance(d, dict) else d
+        return [WebhookDeadLetter.from_dict(x) for x in (items or [])]
+
+    def replay_webhook_dead_letters(
+        self, delivery_ids: Optional[List[str]] = None
+    ) -> int:
+        """Queue dead-lettered webhook deliveries to be sent again.
+
+        Pass ``delivery_ids`` to replay only those deliveries. Called with no
+        argument it replays EVERY dead-lettered delivery of your account. An
+        empty list replays nothing. Each delivery keeps its idempotency key, so
+        a handler that already processed it can skip the duplicate.
+
+        Returns how many deliveries were requeued.
+        """
+        payload: Dict[str, Any] = {}
+        if delivery_ids is not None:
+            payload["delivery_ids"] = list(delivery_ids)
+        d = self._request(
+            "POST", "/v1/webhooks/dead-letters/replay", json_body=payload
+        )
+        return int(d.get("requeued", 0) or 0) if isinstance(d, dict) else 0
 
 
 # -- webhook signature verification -----------------------------------------
@@ -625,6 +935,21 @@ def _seg(value: str) -> str:
     here. The gateway decodes it back to the original id.
     """
     return quote(str(value), safe="")
+
+
+def _subject_id(value: Optional[str], name: str) -> str:
+    """Check a selfie or user id before it goes into a delete request.
+
+    The API answers an empty id, "." and ".." with a 400. Failing here, before
+    any request, keeps a dot segment from being collapsed into a different
+    route on the way, and keeps an empty ``user_id`` from widening a delete.
+    """
+    v = "" if value is None else str(value)
+    if v.strip() in ("", ".", ".."):
+        raise SightRadarError(
+            f"{name} must be a non-empty id other than '.' or '..'"
+        )
+    return v
 
 
 def _parse_retry_after(value: Optional[str]) -> Optional[float]:
