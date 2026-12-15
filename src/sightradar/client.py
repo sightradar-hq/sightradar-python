@@ -22,7 +22,7 @@ from urllib import request as urlrequest
 from urllib.parse import quote, urlencode
 
 from ._version import __version__
-from .errors import SightRadarError, error_for_status
+from .errors import SightRadarError, error_details_from_body, error_for_status
 from .models import (
     Batch,
     BatchList,
@@ -166,14 +166,17 @@ class SightRadar:
     @staticmethod
     def _raise(status: int, body: bytes) -> None:
         message = f"request failed ({status})"
+        error_code: Optional[str] = None
+        docs_url: Optional[str] = None
         try:
             parsed = json.loads(body)
             if isinstance(parsed, dict) and parsed.get("error"):
                 message = str(parsed["error"])
+            error_code, docs_url = error_details_from_body(parsed)
         except (json.JSONDecodeError, ValueError):
             if body:
                 message = body.decode("utf-8", "replace")[:300]
-        raise error_for_status(status, message)
+        raise error_for_status(status, message, error_code=error_code, docs_url=docs_url)
 
     # -- multipart ----------------------------------------------------------
 
@@ -333,7 +336,23 @@ class SightRadar:
         )
 
     def restore_photo(self, collection_id: str, photo_id: str) -> Dict[str, Any]:
-        """Undo a soft photo delete while its vectors still exist."""
+        """Undo a soft photo delete while its vectors still exist.
+
+        Works inside the grace window only. An immediate delete cannot be
+        undone; re-index the photo instead.
+
+        Returns the 200 answer: ``restored`` (True), ``found`` (True),
+        ``restored_faces`` (int, the faces searchable again), plus
+        ``collection_id`` and ``photo_id``.
+
+        Raises:
+            NotFoundError: 404. With ``error_code == "photo_not_found"`` when
+                there is nothing to restore for this photo: the id was never
+                indexed in the collection, it was already restored, or the
+                grace-window purge removed its faces. Repeating a successful
+                restore therefore raises this. Without that code when the
+                collection does not exist or is not active.
+        """
         return self._request(
             "POST",
             f"/v1/collections/{_seg(collection_id)}/photos/{_seg(photo_id)}/restore",
