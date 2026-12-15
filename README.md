@@ -125,10 +125,25 @@ status = sr.deletion_status("event-2026")        # status.erased -> phase comple
 
 # One photo's faces only.
 sr.delete_photo("event-2026", "img-42")
-sr.restore_photo("event-2026", "img-42")
+restored = sr.restore_photo("event-2026", "img-42")  # restored["restored_faces"]: faces back in search
 
 # After a delete has fully completed, start the same id again, empty.
 sr.recreate_collection("event-2026")
+```
+
+`restore_photo` raises `NotFoundError` when there is nothing to restore: the
+photo id was never indexed in the collection, it was already restored, or the
+grace-window purge removed its faces. Its `error_code` is `photo_not_found`, so
+repeating a successful restore raises this. A missing or inactive collection is
+also a 404, without that code:
+
+```python
+try:
+    sr.restore_photo("event-2026", "img-42")
+except NotFoundError as e:
+    if e.error_code != "photo_not_found":
+        raise
+    # nothing to restore for this photo
 ```
 
 Selfie deletes are immediate and NOT restorable. They remove registered
@@ -254,6 +269,13 @@ try:
 except NotFoundError as e:
     print(e.status_code, e.message)
 ```
+
+Every error also has `error_code`, the gateway's stable code (for example
+`insufficient_credits` or `photo_not_found`), and `docs_url`, a link to that
+code on [sightradar.com/docs/errors](https://sightradar.com/docs/errors). Branch
+on `error_code` rather than `message`, which may change. Both are `None` when
+the response carried no code (some errors don't yet) and for network failures,
+so fall back to `status_code`.
 
 ## Image inputs
 
