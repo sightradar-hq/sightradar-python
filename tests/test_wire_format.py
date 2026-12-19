@@ -73,7 +73,11 @@ def test_register_selfie_multipart_sends_userId_field():
         sr.register_selfie("c", "u1", file=b"\xff\xd8jpegbytes")
     assert seen["headers"]["content-type"].startswith("multipart/form-data")
     assert b'name="userId"\r\n\r\nu1\r\n' in seen["body"]
-    assert b'name="selfieId"' not in seen["body"]  # optional, omitted when None
+    # Defaults to the engine's content id, sent explicitly so a keyed retry is
+    # recognised as the same selfie.
+    import hashlib
+    want = hashlib.sha256(b"\xff\xd8jpegbytes").hexdigest()[:32].encode()
+    assert b'name="selfieId"\r\n\r\n' + want + b"\r\n" in seen["body"]
     assert b'name="file"; filename="upload.jpg"' in seen["body"]
 
 
@@ -121,12 +125,12 @@ def test_photo_delete_and_restore_escape_photo_id():
     seen, patch = _capture({"deleted": True})
     sr = SightRadar(api_key="frs_test")
     with patch:
-        sr.delete_photo("c", "a/b c", immediate=True)
-    assert seen["path"] == "/v1/collections/c/photos/a%2Fb%20c"
+        sr.delete_photo("c", "a?b c", immediate=True)
+    assert seen["path"] == "/v1/collections/c/photos/a%3Fb%20c"
     assert seen["query"] == {"immediate": ["true"]}
     with patch:
-        sr.restore_photo("c", "a/b c")
-    assert seen["path"] == "/v1/collections/c/photos/a%2Fb%20c/restore"
+        sr.restore_photo("c", "a?b c")
+    assert seen["path"] == "/v1/collections/c/photos/a%3Fb%20c/restore"
 
 
 def test_index_sends_idempotency_key_header():
@@ -205,8 +209,8 @@ def test_collection_id_is_percent_encoded_in_every_path():
         (lambda: sr.delete_collection(cid), f"/v1/collections/{enc}", {"status": "deletion_pending"}),
         (lambda: sr.restore_collection(cid), f"/v1/collections/{enc}/restore", {}),
         (lambda: sr.deletion_status(cid), f"/v1/collections/{enc}/deletion", {}),
-        (lambda: sr.delete_photo(cid, "p/1"), f"/v1/collections/{enc}/photos/p%2F1", {}),
-        (lambda: sr.restore_photo(cid, "p/1"), f"/v1/collections/{enc}/photos/p%2F1/restore", {}),
+        (lambda: sr.delete_photo(cid, "p#1"), f"/v1/collections/{enc}/photos/p%231", {}),
+        (lambda: sr.restore_photo(cid, "p#1"), f"/v1/collections/{enc}/photos/p%231/restore", {}),
         (lambda: sr.get_batch("b/1"), "/v1/batches/b%2F1", {}),
         (lambda: sr.get_batch_photos("b/1"), "/v1/batches/b%2F1/photos", {}),
         (lambda: sr.delete_webhook("w/1"), "/v1/webhooks/w%2F1", {}),

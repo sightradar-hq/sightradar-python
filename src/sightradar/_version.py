@@ -4,4 +4,4 @@
 it, and the client sends it in the ``User-Agent`` header.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"

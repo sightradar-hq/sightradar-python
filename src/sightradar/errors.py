@@ -2,21 +2,37 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 
 class SightRadarError(Exception):
-    """Base error for all non-2xx API responses and transport failures.
+    """Base error for all non-2xx API responses and transport failures
+    (timeouts, dropped connections, DNS and TLS errors).
 
     Attributes:
         message: Human-readable error message (from the API ``error`` field when present).
         status_code: HTTP status code, or ``None`` for transport-level failures.
+        code: The API's machine-readable ``error_code`` (for example
+            ``"index_in_progress"`` or ``"already_indexed"``), when sent.
+        retry_after: Seconds from the ``Retry-After`` header, when sent.
+        body: The parsed JSON error body, when there was one.
     """
 
-    def __init__(self, message: str, status_code: Optional[int] = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        *,
+        code: Optional[str] = None,
+        retry_after: Optional[float] = None,
+        body: Any = None,
+    ):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.code = code
+        self.retry_after = retry_after
+        self.body = body
 
     def __str__(self) -> str:  # pragma: no cover - trivial
         if self.status_code is not None:
@@ -40,14 +56,14 @@ class RateLimitError(SightRadarError):
     """Raised on 429 — too many requests; back off and retry."""
 
 
-def error_for_status(status_code: int, message: str) -> SightRadarError:
-    """Map an HTTP status to the most specific error subclass."""
-    if status_code == 401:
-        return AuthenticationError(message, status_code)
-    if status_code == 402:
-        return InsufficientCreditsError(message, status_code)
-    if status_code == 404:
-        return NotFoundError(message, status_code)
-    if status_code == 429:
-        return RateLimitError(message, status_code)
-    return SightRadarError(message, status_code)
+def error_for_status(status_code: int, message: str, **extra: Any) -> SightRadarError:
+    """Map an HTTP status to the most specific error subclass.
+
+    ``extra`` may carry ``code``, ``retry_after`` and ``body``."""
+    cls = {
+        401: AuthenticationError,
+        402: InsufficientCreditsError,
+        404: NotFoundError,
+        429: RateLimitError,
+    }.get(status_code, SightRadarError)
+    return cls(message, status_code, **extra)
