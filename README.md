@@ -10,7 +10,7 @@
 <h1 align="center">SightRadar — Face Recognition API for Python</h1>
 
 <p align="center">
-  <strong>A high-accuracy face recognition API and a drop-in AWS Rekognition alternative.</strong><br>
+  <strong>A high-accuracy face recognition API and an AWS Rekognition alternative.</strong><br>
   Official Python client for the <a href="https://sightradar.com">SightRadar</a> facial recognition API — face detection, 1:1 verification, and 1:N face search with zero runtime dependencies.
 </p>
 
@@ -31,7 +31,7 @@ If you are looking for an **AWS Rekognition alternative** with **high-accuracy f
 
 - 🎯 **High-accuracy facial recognition** — state-of-the-art embeddings with quality gating for reliable matches
 - ⚡ **Fast face search** — index millions of faces and search a collection with a single selfie
-- 🔁 **Drop-in AWS Rekognition alternative** — familiar `index` / `search` / `detect` / `compare` operations
+- 🔁 **AWS Rekognition alternative** — familiar `index` / `search` / `detect` / `compare` operations; boto3 call sites can move with the separate [Rekognition shim](https://pypi.org/project/sightradar-rekognition-shim/)
 - 💸 **Transparent, usage-based pricing** — pay per call, no minimums ([see pricing](https://sightradar.com/pricing))
 - 🪶 **Zero dependencies** — pure standard-library client, easy to audit and vendor
 
@@ -39,7 +39,7 @@ If you are looking for an **AWS Rekognition alternative** with **high-accuracy f
 
 ## SightRadar vs. AWS Rekognition
 
-Already wrote code against **AWS Rekognition**? SightRadar mirrors the operations you know — `IndexFaces`, `SearchFacesByImage`, `DetectFaces`, `CompareFaces` — so migrating is mostly a find-and-replace, not a rewrite. See the [migration guide](https://sightradar.com/migrate).
+Already wrote code against **AWS Rekognition**? SightRadar offers the operations you know — `IndexFaces`, `SearchFacesByImage`, `DetectFaces`, `CompareFaces` — through its own REST API. It does not speak the AWS protocol, so pointing boto3 at a new `endpoint_url` does not work. To keep boto3-style call sites, use the [`sightradar-rekognition-shim`](https://pypi.org/project/sightradar-rekognition-shim/) package; otherwise switch the calls to this SDK. See the [migration guide](https://sightradar.com/migrate).
 
 | | SightRadar | AWS Rekognition |
 |---|---|---|
@@ -74,8 +74,10 @@ sr = SightRadar(api_key="frs_...")   # or: SightRadar() with SIGHTRADAR_API_KEY 
 # 1. Create a collection to hold faces.
 sr.create_collection("event-2026")
 
-# 2. Index faces from photos (URL, GCS key, or a local file).
-sr.index("event-2026", url="https://example.com/group.jpg")
+# 2. Index faces from photos (URL, GCS key, or a local file). Give each photo
+#    your own photo_id: it is the id you delete it by later. (For a file the
+#    default is a hash of its bytes; ids must not contain "/".)
+sr.index("event-2026", url="https://example.com/group.jpg", photo_id="img-41")
 sr.index("event-2026", file="/path/to/photo.jpg", photo_id="img-42")
 
 # 3. Search the collection with one selfie.
@@ -105,11 +107,15 @@ print(cmp.match, cmp.similarity)
 ## Selfies and search by id
 
 Register one selfie per person, then search with the returned ``point_id``
-instead of re-uploading an image (cheaper: the search-by-id tier).
+instead of re-uploading an image (cheaper: the search-by-id tier). Search by
+id works with selfie point ids only, not with the point ids `index` returns.
 
 ```python
 reg = sr.register_selfie("event-2026", "user-42", url="https://example.com/selfie.jpg")
-hits = sr.search_by_id("event-2026", reg.point_id, limit=20)
+if reg.face_found:
+    hits = sr.search_by_id("event-2026", reg.point_id, limit=20)
+else:
+    print("no usable face:", reg.reason)
 ```
 
 ## Deleting (soft by default, restorable)
@@ -119,16 +125,19 @@ hits = sr.search_by_id("event-2026", reg.point_id, limit=20)
 receipt = sr.delete_collection("event-2026")     # receipt.restorable is True
 sr.restore_collection("event-2026")
 
-# Immediate / compliance (GDPR / BIPA) erasure — NOT restorable.
-sr.delete_collection("event-2026", compliance=True)
-status = sr.deletion_status("event-2026")        # status.erased -> phase completed + verified_zero
-
 # One photo's faces only.
 sr.delete_photo("event-2026", "img-42")
 sr.restore_photo("event-2026", "img-42")
 
-# After a delete has fully completed, start the same id again, empty.
-sr.recreate_collection("event-2026")
+# Immediate erasure — NOT restorable. Once it has fully completed, the same
+# id can be started again, empty.
+sr.delete_collection("event-2026", immediate=True)
+status = sr.deletion_status("event-2026")        # status.erased -> phase completed + verified_zero
+sr.recreate_collection("event-2026")             # after status.erased
+
+# Compliance (GDPR / BIPA) erasure — NOT restorable, audited. A collection
+# erased this way cannot be recreated under the same id.
+sr.delete_collection("old-event", compliance=True)
 ```
 
 Selfie deletes are immediate and NOT restorable. They remove registered
@@ -144,10 +153,12 @@ r = sr.delete_user_selfies("event-2026", "user-42")
 print(r.deleted_selfie_ids, r.deleted_count)
 ```
 
-Counts come from a fast registry. Pass `verify=True` for a live read:
+Counts come from a fast registry. Pass `verify=True` for a live read. If the
+live read fails, `describe_collection` still answers with the registry counts,
+so check `counts_source` (`collection_metrics` raises instead):
 
 ```python
-sr.describe_collection("event-2026", verify=True).counts_source   # "engine"
+sr.describe_collection("event-2026", verify=True).counts_source   # "engine" when live
 sr.collection_metrics("event-2026", verify=True)
 ```
 
@@ -216,10 +227,13 @@ sr.replay_webhook_dead_letters()                 # every failed delivery
 
 ## Retries and idempotency
 
-Retries are off by default. Pass ``max_retries`` to retry 429/502/503 with
-backoff. Only GETs and calls that carry an ``idempotency_key`` are retried, so
-a retry can never double-charge you. Deletes, the failed-photo retry and
-the webhook replay are never retried for you.
+Retries are off by default. Pass ``max_retries`` to retry 429/502/503/504,
+timeouts and dropped connections with backoff (honouring ``Retry-After``).
+Only GETs and calls that carry a non-blank ``idempotency_key`` are retried, so
+a retry is never charged twice. A keyed call that timed out may already have
+run; its retry is answered from the key (a selfie replay returns the stored
+result, other calls may answer 409). Deletes, the failed-photo retry and the
+webhook replay are never retried for you.
 
 ```python
 sr = SightRadar(api_key="frs_...", max_retries=3)
@@ -254,6 +268,12 @@ try:
 except NotFoundError as e:
     print(e.status_code, e.message)
 ```
+
+Every error also carries `e.code` (the API's `error_code`, for example
+`"index_in_progress"`, which is worth retrying after `e.retry_after` seconds,
+versus `"already_indexed"`, which is final), `e.retry_after` and `e.body`.
+Timeouts and dropped connections raise `SightRadarError` with
+`status_code` `None`.
 
 ## Image inputs
 

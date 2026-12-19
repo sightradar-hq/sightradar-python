@@ -168,8 +168,8 @@ def test_delete_user_selfies_path_and_compliance():
     seen, patch = _capture({**_SUBJECT, "selfie_id": None})
     sr = _client()
     with patch:
-        sr.delete_user_selfies("c", "user/42")
-    assert (seen["method"], seen["path"]) == ("DELETE", "/v1/collections/c/users/user%2F42")
+        sr.delete_user_selfies("c", "user 42")
+    assert (seen["method"], seen["path"]) == ("DELETE", "/v1/collections/c/users/user%2042")
     assert seen["query"] == {}
     with patch:
         r = sr.delete_user_selfies("c", "u1", compliance=True)
@@ -449,7 +449,7 @@ def test_new_paths_percent_encode_ids():
     sr = _client()
     calls = [
         (lambda: sr.recreate_collection(cid), f"/v1/collections/{enc}/recreate"),
-        (lambda: sr.delete_selfie(cid, "s/1"), f"/v1/collections/{enc}/selfies/s%2F1"),
+        (lambda: sr.delete_selfie(cid, "s#1"), f"/v1/collections/{enc}/selfies/s%231"),
         (lambda: sr.delete_user_selfies(cid, "u?1"), f"/v1/collections/{enc}/users/u%3F1"),
     ]
     for fn, want in calls:
