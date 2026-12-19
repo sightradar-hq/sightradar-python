@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import mimetypes
 import os
 import random
 import time
-import uuid
 from typing import Any, BinaryIO, Dict, List, Optional, Union
 from urllib import error as urlerror
 from urllib import request as urlrequest
@@ -42,8 +42,9 @@ from .models import (
     WebhookDeadLetter,
 )
 
-# HTTP statuses that are safe to retry when retries are enabled.
-_RETRYABLE_STATUSES = frozenset({429, 502, 503})
+# HTTP statuses that are safe to retry when retries are enabled. A 504 is an
+# engine timeout the API refunds, so a retry with the same key is charged once.
+_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 
 DEFAULT_BASE_URL = "https://api.sightradar.com"
 
@@ -76,7 +77,8 @@ class SightRadar:
         self.api_key = key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        # Opt-in retries: when > 0, retry 429/502/503 with exponential backoff
+        # Opt-in retries: when > 0, retry 429/502/503/504 and transport
+        # failures (timeouts, dropped connections) with exponential backoff
         # + jitter, honoring Retry-After. Off (0) by default.
         self.max_retries = max(0, int(max_retries))
 
@@ -107,7 +109,10 @@ class SightRadar:
                 url = f"{url}?{urlencode(params)}"
 
         headers = self._headers()
-        if idempotency_key:
+        # A blank key would be sent as an empty header (or not at all), which
+        # the API treats as "no key": never let one turn on retries.
+        idempotency_key = _clean_key(idempotency_key)
+        if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         data: Optional[bytes] = None
         if json_body is not None:
@@ -133,8 +138,7 @@ class SightRadar:
             )
             try:
                 with urlrequest.urlopen(req, timeout=self.timeout) as resp:
-                    body = resp.read()
-                    return self._parse(resp.status, body)
+                    status, body = resp.status, resp.read()
             except urlerror.HTTPError as e:
                 # Retry only the designated transient statuses, and only when
                 # retries are enabled and attempts remain.
@@ -147,10 +151,25 @@ class SightRadar:
                     time.sleep(_backoff_delay(attempt, retry_after))
                     attempt += 1
                     continue
-                body = e.read()
-                self._raise(e.code, body)
-            except urlerror.URLError as e:  # network / DNS / TLS
-                raise SightRadarError(f"request failed: {e.reason}") from e
+                try:
+                    err_body = e.read()
+                except (OSError, http.client.HTTPException):
+                    err_body = b""
+                self._raise(e.code, err_body, e.headers)
+            except (OSError, http.client.HTTPException) as e:
+                # URLError (DNS, TLS, refused) and the failures urllib raises
+                # outside it: a read timeout while waiting for the answer
+                # (TimeoutError), a dropped connection (RemoteDisconnected,
+                # ConnectionResetError) or a cut-off body (IncompleteRead).
+                # Same retry rule as a 503: a keyed POST that timed out may
+                # already have run, and its retry is answered from the key.
+                if attempt < max_retries:
+                    time.sleep(_backoff_delay(attempt, None))
+                    attempt += 1
+                    continue
+                reason = e.reason if isinstance(e, urlerror.URLError) else repr(e)
+                raise SightRadarError(f"request failed: {reason}") from e
+            return self._parse(status, body)
 
     @staticmethod
     def _parse(status: int, body: bytes) -> Any:
@@ -164,16 +183,34 @@ class SightRadar:
             )
 
     @staticmethod
-    def _raise(status: int, body: bytes) -> None:
+    def _raise(status: int, body: bytes, headers: Any = None) -> None:
         message = f"request failed ({status})"
+        code: Optional[str] = None
+        parsed: Any = None
         try:
             parsed = json.loads(body)
-            if isinstance(parsed, dict) and parsed.get("error"):
-                message = str(parsed["error"])
         except (json.JSONDecodeError, ValueError):
             if body:
                 message = body.decode("utf-8", "replace")[:300]
-        raise error_for_status(status, message)
+        if isinstance(parsed, dict):
+            for key in ("error", "detail", "message"):
+                if parsed.get(key):
+                    message = str(parsed[key])
+                    break
+            detail = parsed.get("error_detail")
+            code = parsed.get("error_code") or (
+                detail.get("code") if isinstance(detail, dict) else None
+            )
+        retry_after = _parse_retry_after(
+            headers.get("Retry-After") if headers is not None else None
+        )
+        raise error_for_status(
+            status,
+            message,
+            code=str(code) if code else None,
+            retry_after=retry_after,
+            body=parsed if parsed is not None else None,
+        )
 
     # -- multipart ----------------------------------------------------------
 
@@ -182,28 +219,10 @@ class SightRadar:
     ) -> tuple[bytes, str]:
         """Build a multipart/form-data body from a file + optional fields."""
         filename, content = _read_file(file)
-        boundary = f"----sightradar{uuid.uuid4().hex}"
-        ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-        buf = io.BytesIO()
-
-        def w(s: str) -> None:
-            buf.write(s.encode("utf-8"))
-
-        for k, v in (fields or {}).items():
-            if v is None:
-                continue
-            w(f"--{boundary}\r\n")
-            w(f'Content-Disposition: form-data; name="{k}"\r\n\r\n')
-            w(f"{v}\r\n")
-
-        w(f"--{boundary}\r\n")
-        w(f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n')
-        w(f"Content-Type: {ctype}\r\n\r\n")
-        buf.write(content)
-        w(f"\r\n--{boundary}--\r\n")
-        return buf.getvalue(), f"multipart/form-data; boundary={boundary}"
+        return _multipart_body(filename, content, fields)
 
     # -- collections --------------------------------------------------------
+
 
     def create_collection(self, collection_id: str) -> Collection:
         """Create a collection. Idempotent-ish: a duplicate raises (409)."""
@@ -417,10 +436,21 @@ class SightRadar:
 
         Provide exactly one image source: ``url``, ``gcs_key``, or ``file``.
         Pass ``idempotency_key`` so a retried call is never charged twice.
+
+        ``photo_id`` is the id you later delete or restore the photo by. For a
+        ``file`` it defaults to the first 32 hex characters of the file's
+        SHA-256, so the same file always gets the same id. For a ``url`` or
+        ``gcs_key``, pass your own ``photo_id``: the default there is chosen by
+        the server and is not returned in a form you can rely on for deletes.
+        An id must not contain ``/`` (the API cannot address it later).
         """
         path = f"/v1/collections/{_seg(collection_id)}/index"
+        _check_new_id(photo_id, "photo_id")
         if file is not None:
-            body, ctype = self._multipart(file, {"photoId": photo_id})
+            filename, content = _read_file(file)
+            if photo_id is None:
+                photo_id = _content_id(content)
+            body, ctype = _multipart_body(filename, content, {"photoId": photo_id})
             d = self._request(
                 "POST", path, raw_body=body, content_type=ctype,
                 idempotency_key=idempotency_key,
@@ -483,7 +513,9 @@ class SightRadar:
         """Search using a previously-stored selfie ``point_id``.
 
         The engine reads the id from the ``pointId`` field; it must be a UUID or
-        an unsigned integer as returned by :meth:`register_selfie` / :meth:`index`.
+        an unsigned integer as returned by :meth:`register_selfie`. Only selfie
+        point ids work today: a ``point_id`` from :meth:`index` returns no
+        matches with ``reason == "point_not_found"``.
         """
         payload: Dict[str, Any] = {"pointId": point_id}
         if threshold is not None:
@@ -509,15 +541,24 @@ class SightRadar:
         """Register a single-face selfie you can later search by ``point_id``.
 
         ``user_id`` is required by the API (it is the Rekognition ``UserId``
-        analog). ``selfie_id`` is optional and defaults to a content hash.
+        analog). ``selfie_id`` is optional. For a ``file`` it defaults to the
+        first 32 hex characters of the file's SHA-256 (the id the engine would
+        pick), sent explicitly so a retry with the same ``idempotency_key`` is
+        recognised as the same selfie. For a ``url`` or ``gcs_key``, pass your
+        own ``selfie_id`` if you may retry. Ids must not contain ``/``.
         Billable (real-time tier).
         """
         if not user_id:
             raise SightRadarError("register_selfie requires a non-empty user_id")
+        _check_new_id(user_id, "user_id")
+        _check_new_id(selfie_id, "selfie_id")
         path = f"/v1/collections/{_seg(collection_id)}/selfies"
         if file is not None:
-            body, ctype = self._multipart(
-                file, {"userId": user_id, "selfieId": selfie_id}
+            filename, content = _read_file(file)
+            if selfie_id is None:
+                selfie_id = _content_id(content)
+            body, ctype = _multipart_body(
+                filename, content, {"userId": user_id, "selfieId": selfie_id}
             )
             d = self._request(
                 "POST", path, raw_body=body, content_type=ctype,
@@ -932,9 +973,79 @@ def _seg(value: str) -> str:
 
     urllib refuses to send a non-ASCII request line, and an unencoded "/" or
     "?" would change the route, so every id we splice into a path goes through
-    here. The gateway decodes it back to the original id.
+    here. An id containing "/" still cannot be addressed: the API answers 400
+    for an encoded "/" in a path, which is why new ids with "/" are refused
+    before upload (see :func:`_check_new_id`).
     """
     return quote(str(value), safe="")
+
+
+def _check_new_id(value: Optional[str], name: str) -> None:
+    """Refuse a new photo, selfie or user id the API could not delete later.
+
+    An id with "/" is accepted at upload but every per-id delete and restore
+    route answers 400 for it, so the record could never be erased by id.
+    """
+    if value is not None and "/" in str(value):
+        raise SightRadarError(
+            f"{name} must not contain '/': the API cannot delete or restore "
+            "a record by such an id"
+        )
+
+
+def _content_id(content: bytes) -> str:
+    """The default photo or selfie id for uploaded bytes: the first 32 hex
+    characters of their SHA-256, the same rule the engine uses."""
+    return hashlib.sha256(content).hexdigest()[:32]
+
+
+def _clean_key(key: Optional[str]) -> Optional[str]:
+    """An idempotency key with surrounding whitespace removed, or ``None``
+    when it is missing or blank."""
+    if key is None:
+        return None
+    key = str(key).strip()
+    return key or None
+
+
+def _multipart_body(
+    filename: str, content: bytes, fields: Optional[Dict[str, Any]] = None
+) -> tuple[bytes, str]:
+    """Build a multipart/form-data body.
+
+    The boundary is derived from the content, not random, so the same file and
+    fields always give the same bytes: the API's request fingerprint (used for
+    default ids and for matching a retry to the first attempt) stays stable.
+    """
+    digest = hashlib.sha256()
+    digest.update(content)
+    for k, v in sorted((fields or {}).items()):
+        if v is not None:
+            digest.update(f"\0{k}\0{v}".encode("utf-8"))
+    boundary = f"----sightradar{digest.hexdigest()[:32]}"
+    # No CR/LF or quote may break out of the Content-Disposition value.
+    safe_name = (
+        filename.replace("\r", "").replace("\n", "").replace('"', "%22")
+    ) or "upload.jpg"
+    ctype = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    buf = io.BytesIO()
+
+    def w(s: str) -> None:
+        buf.write(s.encode("utf-8"))
+
+    for k, v in (fields or {}).items():
+        if v is None:
+            continue
+        w(f"--{boundary}\r\n")
+        w(f'Content-Disposition: form-data; name="{k}"\r\n\r\n')
+        w(f"{v}\r\n")
+
+    w(f"--{boundary}\r\n")
+    w(f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n')
+    w(f"Content-Type: {ctype}\r\n\r\n")
+    buf.write(content)
+    w(f"\r\n--{boundary}--\r\n")
+    return buf.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
 def _subject_id(value: Optional[str], name: str) -> str:
@@ -965,9 +1076,13 @@ def _parse_retry_after(value: Optional[str]) -> Optional[float]:
 
 
 def _backoff_delay(attempt: int, retry_after: Optional[float]) -> float:
-    """Exponential backoff with jitter, capped; honors ``Retry-After``."""
+    """Exponential backoff with jitter, capped; honors ``Retry-After``.
+
+    A small jitter rides on top of ``Retry-After`` too, so workers refused at
+    the same moment do not all come back at the same moment."""
     if retry_after is not None:
-        return min(retry_after, 60.0)
+        wait = min(retry_after, 60.0)
+        return wait + random.uniform(0, max(wait, 0.1) * 0.25)
     base = min(2.0 ** attempt, 30.0)
     return base + random.uniform(0, base * 0.25)
 
