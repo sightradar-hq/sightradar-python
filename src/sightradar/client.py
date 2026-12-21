@@ -186,6 +186,7 @@ class SightRadar:
     def _raise(status: int, body: bytes, headers: Any = None) -> None:
         message = f"request failed ({status})"
         code: Optional[str] = None
+        docs_url: Optional[str] = None
         parsed: Any = None
         try:
             parsed = json.loads(body)
@@ -198,16 +199,25 @@ class SightRadar:
                     message = str(parsed[key])
                     break
             detail = parsed.get("error_detail")
-            code = parsed.get("error_code") or (
-                detail.get("code") if isinstance(detail, dict) else None
-            )
+            if not isinstance(detail, dict):
+                detail = {}
+            # Most errors send error_code; two 409s (confirmation_required,
+            # collection_not_writable) send a top-level "code" instead.
+            for candidate in (parsed.get("error_code"), detail.get("code"), parsed.get("code")):
+                if isinstance(candidate, str) and candidate:
+                    code = candidate
+                    break
+            url = detail.get("docs_url")
+            if isinstance(url, str) and url:
+                docs_url = url
         retry_after = _parse_retry_after(
             headers.get("Retry-After") if headers is not None else None
         )
         raise error_for_status(
             status,
             message,
-            code=str(code) if code else None,
+            code=code,
+            docs_url=docs_url,
             retry_after=retry_after,
             body=parsed if parsed is not None else None,
         )
@@ -352,7 +362,17 @@ class SightRadar:
         )
 
     def restore_photo(self, collection_id: str, photo_id: str) -> Dict[str, Any]:
-        """Undo a soft photo delete while its vectors still exist."""
+        """Undo a soft photo delete while its vectors still exist.
+
+        Returns ``restored``, ``collection_id``, ``photo_id`` and, when the
+        engine reports it, ``restored_faces`` (faces searchable again).
+
+        Raises :class:`NotFoundError` with ``code == "photo_not_found"`` when
+        there is nothing to restore: the photo id was never indexed in the
+        collection, it was already restored, or the grace-window purge removed
+        its faces. A missing or inactive collection is also a 404, without
+        that code.
+        """
         return self._request(
             "POST",
             f"/v1/collections/{_seg(collection_id)}/photos/{_seg(photo_id)}/restore",
