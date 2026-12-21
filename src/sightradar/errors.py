@@ -14,6 +14,8 @@ class SightRadarError(Exception):
         status_code: HTTP status code, or ``None`` for transport-level failures.
         code: The API's machine-readable ``error_code`` (for example
             ``"index_in_progress"`` or ``"already_indexed"``), when sent.
+        docs_url: Link to this code on sightradar.com/docs/errors
+            (``error_detail.docs_url``), when sent.
         retry_after: Seconds from the ``Retry-After`` header, when sent.
         body: The parsed JSON error body, when there was one.
     """
@@ -26,11 +28,13 @@ class SightRadarError(Exception):
         code: Optional[str] = None,
         retry_after: Optional[float] = None,
         body: Any = None,
+        docs_url: Optional[str] = None,
     ):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.code = code
+        self.docs_url = docs_url
         self.retry_after = retry_after
         self.body = body
 
@@ -59,7 +63,7 @@ class RateLimitError(SightRadarError):
 def error_for_status(status_code: int, message: str, **extra: Any) -> SightRadarError:
     """Map an HTTP status to the most specific error subclass.
 
-    ``extra`` may carry ``code``, ``retry_after`` and ``body``."""
+    ``extra`` may carry ``code``, ``docs_url``, ``retry_after`` and ``body``."""
     cls = {
         401: AuthenticationError,
         402: InsufficientCreditsError,
