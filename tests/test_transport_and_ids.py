@@ -12,7 +12,7 @@ from urllib import error as urlerror
 
 import pytest
 
-from sightradar import SightRadar, SightRadarError
+from sightradar import NotFoundError, SightRadar, SightRadarError
 from sightradar import client as client_mod
 
 
@@ -164,6 +164,31 @@ def test_error_code_falls_back_to_error_detail_and_detail_message():
         SightRadar(api_key="frs_test").wallet()
     assert info.value.code == "invalid_request"
     assert info.value.message == "bad field"
+
+
+def test_error_code_falls_back_to_top_level_code_for_the_two_409s():
+    payload = {"error": "collection is not writable", "code": "collection_not_writable"}
+    calls, patch = _script(_http_error(409, payload))
+    with patch, pytest.raises(SightRadarError) as info:
+        SightRadar(api_key="frs_test").index("c", url="https://x/a.jpg", photo_id="p1")
+    assert info.value.code == "collection_not_writable"
+    assert info.value.docs_url is None
+
+
+def test_error_carries_docs_url_and_ignores_empty_codes():
+    payload = {
+        "error": "no photo to restore",
+        "error_code": "",
+        "error_detail": {
+            "code": "photo_not_found",
+            "docs_url": "https://sightradar.com/docs/errors#photo_not_found",
+        },
+    }
+    calls, patch = _script(_http_error(404, payload))
+    with patch, pytest.raises(NotFoundError) as info:
+        SightRadar(api_key="frs_test").restore_photo("c", "p1")
+    assert info.value.code == "photo_not_found"
+    assert info.value.docs_url == "https://sightradar.com/docs/errors#photo_not_found"
 
 
 # -- default ids and multipart --------------------------------------------------------
