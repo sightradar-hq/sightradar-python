@@ -127,7 +127,7 @@ sr.restore_collection("event-2026")
 
 # One photo's faces only.
 sr.delete_photo("event-2026", "img-42")
-sr.restore_photo("event-2026", "img-42")
+restored = sr.restore_photo("event-2026", "img-42")  # restored["restored_faces"]: faces back in search
 
 # Immediate erasure — NOT restorable. Once it has fully completed, the same
 # id can be started again, empty.
@@ -271,7 +271,16 @@ except NotFoundError as e:
 
 Every error also carries `e.code` (the API's `error_code`, for example
 `"index_in_progress"`, which is worth retrying after `e.retry_after` seconds,
-versus `"already_indexed"`, which is final), `e.retry_after` and `e.body`.
+versus `"already_indexed"`, which is final), `e.docs_url` (a link to that code
+on [sightradar.com/docs/errors](https://sightradar.com/docs/errors), when
+sent), `e.retry_after` and `e.body`. Branch on `e.code`, not `e.message`,
+which may change.
+
+`restore_photo` raises `NotFoundError` with `e.code == "photo_not_found"` when
+there is nothing to restore: the photo id was never indexed in the collection,
+it was already restored, or the grace-window purge removed its faces. So
+repeating a successful restore raises this way. A missing or inactive
+collection is also a 404, without that code.
 Timeouts and dropped connections raise `SightRadarError` with
 `status_code` `None`.
 
