@@ -321,8 +321,7 @@ class DeletionStatus:
     @property
     def erased(self) -> bool:
         """True once the delete is complete: the faces and selfies were counted
-        again, and none can be found by search or through the API. It does not
-        cover the encrypted stored files yet."""
+        again, and none can be found by search or through the API."""
         return self.phase == "completed" and self.verified_zero
 
     @classmethod
