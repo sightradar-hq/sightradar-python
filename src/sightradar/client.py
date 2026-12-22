@@ -278,11 +278,13 @@ class SightRadar:
     ) -> DeletionReceipt:
         """Schedule an asynchronous cascade delete of a collection.
 
-        By default this is a SOFT delete: the collection stops serving
-        immediately but nothing is erased until the grace window elapses, and
-        :meth:`restore_collection` undoes it. Pass ``immediate=True`` to start
-        erasing now (not restorable), or ``compliance=True`` for an audited
-        GDPR/BIPA erasure (implies immediate). Pass ``intent="erase"`` to
+        By default this is a SOFT delete: its faces disappear from
+        search and from the API at once, and :meth:`restore_collection` undoes
+        it until ``purge_after`` (7 days by default); after that it can never be
+        restored. Pass ``immediate=True`` to skip the grace
+        window (not restorable), or ``compliance=True`` to also record the
+        GDPR/BIPA request in your audit trail (implies immediate). The
+        encrypted files behind deleted faces are not erased yet. Pass ``intent="erase"`` to
         confirm a plain delete of a non-empty collection when the account has
         the destructive-intent guard enforced. Returns 202 with a workflow id;
         poll :meth:`deletion_status` for authoritative progress.
@@ -309,7 +311,7 @@ class SightRadar:
         Works only once the deletion has completed (``status == "deleted"``).
         Nothing from before the delete comes back: index the photos you still
         need again. Raises (409) while the collection is active, still being
-        deleted, was erased as compliance-class, or has earlier work still
+        deleted, was deleted as compliance-class, or has earlier work still
         queued. For a soft delete in its grace window use
         :meth:`restore_collection` instead. Free.
         """
@@ -320,7 +322,9 @@ class SightRadar:
         """Authoritative status of an asynchronous collection deletion.
 
         Poll until ``phase == "completed"`` and ``verified_zero`` is true before
-        treating the vectors as gone.
+        treating the delete as complete: the faces and selfies were counted
+        again, and none can be found by search or through the API. It does not
+        cover the encrypted stored files yet.
         """
         d = self._request("GET", f"/v1/collections/{_seg(collection_id)}/deletion")
         return DeletionStatus.from_dict(d)
@@ -362,15 +366,15 @@ class SightRadar:
         )
 
     def restore_photo(self, collection_id: str, photo_id: str) -> Dict[str, Any]:
-        """Undo a soft photo delete while its vectors still exist.
+        """Undo a soft photo delete during its grace window.
 
         Returns ``restored``, ``collection_id``, ``photo_id`` and, when the
         engine reports it, ``restored_faces`` (faces searchable again).
 
         Raises :class:`NotFoundError` with ``code == "photo_not_found"`` when
         there is nothing to restore: the photo id was never indexed in the
-        collection, it was already restored, or the grace-window purge removed
-        its faces. A missing or inactive collection is also a 404, without
+        collection, it was already restored, or the grace window has
+        ended. A missing or inactive collection is also a 404, without
         that code.
         """
         return self._request(
@@ -388,14 +392,14 @@ class SightRadar:
     ) -> SubjectDeletion:
         """Delete one registered selfie by the ``selfie_id`` you registered it with.
 
-        Immediate and NOT restorable: every stored version of that selfie is
-        removed before the call returns. An unknown or already deleted
+        Immediate and NOT restorable: no stored version of that selfie can
+        be found or used once the call returns. An unknown or already deleted
         ``selfie_id`` succeeds with an empty ``deleted`` list. Photo faces are
         not touched; use :meth:`delete_photo` for those.
 
         If the same ``selfie_id`` was registered under several users, pass
         ``user_id`` to delete only that user's copy. ``compliance=True`` records
-        the erasure as compliance-class in your audit trail. Free.
+        the delete as compliance-class in your audit trail. Free.
 
         This call is never retried automatically. It is safe to call again
         yourself after a 503: the delete converges.
@@ -1004,7 +1008,7 @@ def _check_new_id(value: Optional[str], name: str) -> None:
     """Refuse a new photo, selfie or user id the API could not delete later.
 
     An id with "/" is accepted at upload but every per-id delete and restore
-    route answers 400 for it, so the record could never be erased by id.
+    route answers 400 for it, so the record could never be deleted by id.
     """
     if value is not None and "/" in str(value):
         raise SightRadarError(

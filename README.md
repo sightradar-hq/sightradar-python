@@ -121,7 +121,8 @@ else:
 ## Deleting (soft by default, restorable)
 
 ```python
-# Soft delete: stops serving now, erased after the grace window. Undo with restore.
+# Soft delete: out of search and the API now. Undo with restore until
+# purge_after (7 days by default); after that it can never be restored.
 receipt = sr.delete_collection("event-2026")     # receipt.restorable is True
 sr.restore_collection("event-2026")
 
@@ -129,16 +130,24 @@ sr.restore_collection("event-2026")
 sr.delete_photo("event-2026", "img-42")
 restored = sr.restore_photo("event-2026", "img-42")  # restored["restored_faces"]: faces back in search
 
-# Immediate erasure — NOT restorable. Once it has fully completed, the same
+# Immediate delete — NOT restorable. Once it has fully completed, the same
 # id can be started again, empty.
 sr.delete_collection("event-2026", immediate=True)
 status = sr.deletion_status("event-2026")        # status.erased -> phase completed + verified_zero
 sr.recreate_collection("event-2026")             # after status.erased
 
-# Compliance (GDPR / BIPA) erasure — NOT restorable, audited. A collection
-# erased this way cannot be recreated under the same id.
+# Compliance (GDPR / BIPA) delete — NOT restorable, audited. A collection
+# deleted this way cannot be recreated under the same id.
 sr.delete_collection("old-event", compliance=True)
 ```
+
+Deleted faces and selfies disappear from search and from the API at once. The
+encrypted files behind them stay in SightRadar's private storage for now: the step that erases
+them permanently is not running yet.
+`status.erased`
+means the faces and selfies were counted again and none can be found; it does
+not cover those stored files yet. See
+[deleting data](https://sightradar.com/docs/guides/deleting-data).
 
 Selfie deletes are immediate and NOT restorable. They remove registered
 selfies only; photo faces stay until you call `delete_photo`.
@@ -146,7 +155,7 @@ selfies only; photo faces stay until you call `delete_photo`.
 ```python
 # One selfie, by the selfie_id you registered it with.
 r = sr.delete_selfie("event-2026", "selfie-7")
-# Only one user's copy, recorded as a compliance erasure.
+# Only one user's copy, recorded as a compliance request.
 sr.delete_selfie("event-2026", "selfie-7", user_id="user-42", compliance=True)
 # Every selfie of one user.
 r = sr.delete_user_selfies("event-2026", "user-42")
@@ -278,7 +287,7 @@ which may change.
 
 `restore_photo` raises `NotFoundError` with `e.code == "photo_not_found"` when
 there is nothing to restore: the photo id was never indexed in the collection,
-it was already restored, or the grace-window purge removed its faces. So
+it was already restored, or the grace window has ended. So
 repeating a successful restore raises this way. A missing or inactive
 collection is also a 404, without that code.
 Timeouts and dropped connections raise `SightRadarError` with
