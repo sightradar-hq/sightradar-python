@@ -141,14 +141,6 @@ sr.recreate_collection("event-2026")             # after status.erased
 sr.delete_collection("old-event", compliance=True)
 ```
 
-Deleted faces and selfies disappear from search and from the API at once. The
-encrypted files behind them stay in SightRadar's private storage for now: the step that erases
-them permanently is not running yet.
-`status.erased`
-means the faces and selfies were counted again and none can be found; it does
-not cover those stored files yet. See
-[deleting data](https://sightradar.com/docs/guides/deleting-data).
-
 Selfie deletes are immediate and NOT restorable. They remove registered
 selfies only; photo faces stay until you call `delete_photo`.
 

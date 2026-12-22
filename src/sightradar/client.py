@@ -283,8 +283,7 @@ class SightRadar:
         it until ``purge_after`` (7 days by default); after that it can never be
         restored. Pass ``immediate=True`` to skip the grace
         window (not restorable), or ``compliance=True`` to also record the
-        GDPR/BIPA request in your audit trail (implies immediate). The
-        encrypted files behind deleted faces are not erased yet. Pass ``intent="erase"`` to
+        GDPR/BIPA request in your audit trail (implies immediate). Pass ``intent="erase"`` to
         confirm a plain delete of a non-empty collection when the account has
         the destructive-intent guard enforced. Returns 202 with a workflow id;
         poll :meth:`deletion_status` for authoritative progress.
@@ -323,8 +322,7 @@ class SightRadar:
 
         Poll until ``phase == "completed"`` and ``verified_zero`` is true before
         treating the delete as complete: the faces and selfies were counted
-        again, and none can be found by search or through the API. It does not
-        cover the encrypted stored files yet.
+        again, and none can be found by search or through the API.
         """
         d = self._request("GET", f"/v1/collections/{_seg(collection_id)}/deletion")
         return DeletionStatus.from_dict(d)
