@@ -23,7 +23,7 @@ class Collection:
     # Where the counts came from: "postgres" (the gateway's count registry) or
     # "engine" (a live read, for example with ``verify=True``).
     counts_source: Optional[str] = None
-    # Set on ``deletion_pending`` collections: when the soft delete becomes permanent.
+    # Set on ``deletion_pending`` collections: when the soft delete can no longer be undone.
     purge_after: Optional[str] = None
 
     @classmethod
@@ -276,7 +276,7 @@ class SelfieResult:
 @dataclass
 class DeletionReceipt:
     """202 body from ``delete_collection``. ``restorable`` is True for a soft
-    delete; ``purge_after`` is when erasure begins."""
+    delete; ``purge_after`` is when it can no longer be undone."""
 
     status: str = ""
     mode: Optional[str] = None
@@ -301,8 +301,8 @@ class DeletionReceipt:
 
 @dataclass
 class DeletionStatus:
-    """Authoritative lifecycle of a collection deletion. The vectors are gone
-    only when ``phase == "completed"`` and ``verified_zero`` is True."""
+    """Authoritative lifecycle of a collection deletion. The delete is
+    complete only when ``phase == "completed"`` and ``verified_zero`` is True."""
 
     collection_id: str = ""
     phase: str = ""
@@ -320,6 +320,9 @@ class DeletionStatus:
 
     @property
     def erased(self) -> bool:
+        """True once the delete is complete: the faces and selfies were counted
+        again, and none can be found by search or through the API. It does not
+        cover the encrypted stored files yet."""
         return self.phase == "completed" and self.verified_zero
 
     @classmethod
